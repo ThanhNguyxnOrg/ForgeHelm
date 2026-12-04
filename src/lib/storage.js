@@ -1,8 +1,12 @@
 import { STORAGE_KEYS } from './constants.js';
 import { deriveKey, encrypt, decrypt, generateSalt } from './crypto.js';
 
-function isPlaintextToken(value) {
+function isLegacyPlaintextToken(value) {
   return typeof value === 'string' && (value.startsWith('ghp_') || value.startsWith('github_pat_'));
+}
+
+function isNonemptyString(value) {
+  return typeof value === 'string' && value.length > 0;
 }
 
 const storage = {
@@ -67,7 +71,7 @@ const storage = {
 
     // 2. Fallback to check if a legacy plaintext token exists in local storage
     const localVal = await this.get(STORAGE_KEYS.TOKEN);
-    if (isPlaintextToken(localVal)) {
+    if (isLegacyPlaintextToken(localVal)) {
       return localVal;
     }
     return null;
@@ -98,7 +102,7 @@ const storage = {
     const encryptedData = await this.get(STORAGE_KEYS.TOKEN);
 
     // Plaintext token left behind under an existing PIN: re-encrypt it with the entered PIN
-    if (salt && isPlaintextToken(encryptedData)) {
+    if (salt && isNonemptyString(encryptedData)) {
       await this.setTokenEncrypted(encryptedData, pin);
       return encryptedData;
     }
@@ -141,11 +145,11 @@ const storage = {
   },
 
   async hasLegacyToken() {
-    return isPlaintextToken(await this.get(STORAGE_KEYS.TOKEN));
+    return isLegacyPlaintextToken(await this.get(STORAGE_KEYS.TOKEN));
   },
 
   async needsReencryption() {
-    return (await this.hasPinCreated()) && (await this.hasLegacyToken());
+    return (await this.hasPinCreated()) && isNonemptyString(await this.get(STORAGE_KEYS.TOKEN));
   },
 
   // --- Last Activity Helpers ---

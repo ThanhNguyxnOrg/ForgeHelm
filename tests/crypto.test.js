@@ -500,4 +500,21 @@ describe('Encrypted token persistence across popup reopen', () => {
     expect(reopened.token).toBe(token);
     expect((await chrome.storage.local.get('fh_token')).fh_token).toBe(token);
   });
+
+  test('a non-PAT-prefix plaintext token is recoverable only when a PIN salt exists', async () => {
+    const otherToken = 'gho_syntheticToken';
+    await chrome.storage.local.set({ fh_token: otherToken });
+    expect((await send('IS_LOCKED')).data).toBe(false);
+    expect((await send('GET_TOKEN')).data.token).toBeNull();
+
+    await storage.setTokenEncrypted(otherToken, pin);
+    await chrome.storage.local.set({ fh_token: otherToken });
+    await chrome.storage.session.remove('fh_token');
+
+    expect((await send('IS_LOCKED')).data).toBe(true);
+    expect((await send('GET_TOKEN')).data.token).toBeNull();
+    expect((await send('UNLOCK_TOKEN', { pin })).ok).toBe(true);
+    expect((await chrome.storage.local.get('fh_token')).fh_token.ciphertext).toBeDefined();
+    expect((await send('GET_TOKEN')).data.token).toBe(otherToken);
+  });
 });
