@@ -1,6 +1,14 @@
 import { STORAGE_KEYS } from './constants.js';
 import { deriveKey, encrypt, decrypt, generateSalt } from './crypto.js';
 
+function isLegacyPlaintextToken(value) {
+  return typeof value === 'string' && (value.startsWith('ghp_') || value.startsWith('github_pat_'));
+}
+
+function isNonemptyString(value) {
+  return typeof value === 'string' && value.length > 0;
+}
+
 const storage = {
   // --- Local Storage Helpers ---
   async get(key) {
@@ -54,21 +62,19 @@ const storage = {
 
   // --- Token Operations ---
   async getToken() {
+    // A plaintext token stored alongside a PIN salt must be re-encrypted before use
+    if (await this.needsReencryption()) return null;
+
     // 1. Try reading from in-memory session cache first
     const sessionToken = await this.sessionGet(STORAGE_KEYS.TOKEN);
     if (sessionToken) return sessionToken;
 
     // 2. Fallback to check if a legacy plaintext token exists in local storage
     const localVal = await this.get(STORAGE_KEYS.TOKEN);
-    if (typeof localVal === 'string' && (localVal.startsWith('ghp_') || localVal.startsWith('github_pat_'))) {
+    if (isLegacyPlaintextToken(localVal)) {
       return localVal;
     }
     return null;
-  },
-
-  async setToken(token) {
-    // Backward compatibility wrapper for old tests or raw storage
-    return this.set(STORAGE_KEYS.TOKEN, token);
   },
 
   async setTokenEncrypted(token, pin) {
@@ -94,7 +100,13 @@ const storage = {
   async unlockToken(pin) {
     const salt = await this.get('fh_salt');
     const encryptedData = await this.get(STORAGE_KEYS.TOKEN);
-    
+
+    // Plaintext token left behind under an existing PIN: re-encrypt it with the entered PIN
+    if (salt && isNonemptyString(encryptedData)) {
+      await this.setTokenEncrypted(encryptedData, pin);
+      return encryptedData;
+    }
+
     if (!salt || !encryptedData || typeof encryptedData === 'string') {
       return null;
     }
@@ -121,6 +133,8 @@ const storage = {
   },
 
   async isLocked() {
+    if (await this.needsReencryption()) return true;
+
     const localVal = await this.get(STORAGE_KEYS.TOKEN);
     // If we have an encrypted object in local storage, but no token in session storage
     if (localVal && typeof localVal === 'object' && localVal.ciphertext) {
@@ -131,8 +145,11 @@ const storage = {
   },
 
   async hasLegacyToken() {
-    const localVal = await this.get(STORAGE_KEYS.TOKEN);
-    return typeof localVal === 'string' && (localVal.startsWith('ghp_') || localVal.startsWith('github_pat_'));
+    return isLegacyPlaintextToken(await this.get(STORAGE_KEYS.TOKEN));
+  },
+
+  async needsReencryption() {
+    return (await this.hasPinCreated()) && isNonemptyString(await this.get(STORAGE_KEYS.TOKEN));
   },
 
   // --- Last Activity Helpers ---

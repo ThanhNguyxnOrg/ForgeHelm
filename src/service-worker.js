@@ -142,7 +142,6 @@ router.register('MIGRATE_LEGACY_TOKEN', async ({ pin }) => {
 
 router.register('VALIDATE_TOKEN', async ({ token }) => {
   const user = await github.validateToken(token);
-  await storage.setToken(token);
   github.setToken(token);
   await storage.updateLastActivity();
   return user;
@@ -156,13 +155,6 @@ router.register('CHECK_TOKEN_CAPABILITIES', async ({ token }) => {
 router.register('GET_TOKEN', async () => {
   const token = await storage.getToken();
   return { token };
-});
-
-router.register('SAVE_TOKEN', async ({ token }) => {
-  await storage.setToken(token);
-  github.setToken(token);
-  await storage.updateLastActivity();
-  return true;
 });
 
 router.register('CLEAR_TOKEN', async () => {
