@@ -24,6 +24,7 @@ import { generateSalt, deriveKey, encrypt, decrypt } from '../src/lib/crypto.js'
 import { storage } from '../src/lib/storage.js';
 import { resetStorage } from './chrome-mock.js';
 import { logger } from '../src/lib/logger.js';
+import { github } from '../src/lib/api.js';
 
 describe('Cryptographic Helpers', () => {
   test('should generate salt correctly', () => {
@@ -391,3 +392,112 @@ describe('Auto-Lock Inactivity Timer', () => {
   });
 });
 
+
+describe('Encrypted token persistence across popup reopen', () => {
+  const pin = '1234';
+  const token = 'ghp_persistedSecureToken';
+  const popupSender = { id: 'fake-id' };
+
+  const send = (type, payload) => new Promise((resolve) => {
+    chrome.runtime.onMessage.trigger({ type, payload }, popupSender, (response) => resolve(response));
+  });
+
+  // Mirrors the popup startup sequence: IS_LOCKED -> GET_TOKEN -> VALIDATE_TOKEN
+  const reopenPopup = async () => {
+    const lockRes = await send('IS_LOCKED');
+    if (lockRes.data) return { locked: true };
+    const tokenRes = await send('GET_TOKEN');
+    const validateRes = await send('VALIDATE_TOKEN', { token: tokenRes.data.token });
+    return { locked: false, token: tokenRes.data.token, validateRes };
+  };
+
+  let validateSpy;
+
+  beforeAll(async () => {
+    await import('../src/service-worker.js');
+  });
+
+  beforeEach(() => {
+    resetStorage();
+    github.setToken('');
+    validateSpy = jest.spyOn(github, 'validateToken').mockResolvedValue({ login: 'octocat' });
+  });
+
+  afterEach(() => {
+    validateSpy.mockRestore();
+  });
+
+  test('save -> reopen -> lock keeps the token encrypted and requires the PIN', async () => {
+    const saveRes = await send('SET_TOKEN_ENCRYPTED', { token, pin });
+    expect(saveRes.ok).toBe(true);
+
+    const reopened = await reopenPopup();
+    expect(reopened.locked).toBe(false);
+    expect(reopened.token).toBe(token);
+    expect(reopened.validateRes.ok).toBe(true);
+
+    const stored = (await chrome.storage.local.get('fh_token')).fh_token;
+    expect(typeof stored).toBe('object');
+    expect(stored.ciphertext).toBeDefined();
+    expect(JSON.stringify(stored)).not.toContain(token);
+
+    // Simulate a browser restart: the session cache is cleared, local storage persists
+    await chrome.storage.session.remove('fh_token');
+    github.setToken('');
+
+    expect((await reopenPopup()).locked).toBe(true);
+    expect((await send('GET_TOKEN')).data.token).toBeNull();
+
+    const wrongPinRes = await send('UNLOCK_TOKEN', { pin: '0000' });
+    expect(wrongPinRes.ok).toBe(false);
+
+    const unlockRes = await send('UNLOCK_TOKEN', { pin });
+    expect(unlockRes.ok).toBe(true);
+    expect((await send('GET_TOKEN')).data.token).toBe(token);
+  });
+
+  test('VALIDATE_TOKEN does not write to token storage', async () => {
+    const validateRes = await send('VALIDATE_TOKEN', { token });
+    expect(validateRes.ok).toBe(true);
+    expect((await chrome.storage.local.get('fh_token')).fh_token).toBeUndefined();
+  });
+
+  test('SAVE_TOKEN plaintext handler is no longer accepted', async () => {
+    const res = await send('SAVE_TOKEN', { token });
+    expect(res.ok).toBe(false);
+    expect((await chrome.storage.local.get('fh_token')).fh_token).toBeUndefined();
+  });
+
+  test('plaintext token overwritten under an existing PIN is locked and re-encrypted on unlock', async () => {
+    await storage.setTokenEncrypted(token, pin);
+    // Reproduce the state left by the previous VALIDATE_TOKEN behavior
+    await chrome.storage.local.set({ fh_token: token });
+
+    expect(await storage.needsReencryption()).toBe(true);
+    expect((await reopenPopup()).locked).toBe(true);
+    expect((await send('GET_TOKEN')).data.token).toBeNull();
+
+    const unlockRes = await send('UNLOCK_TOKEN', { pin });
+    expect(unlockRes.ok).toBe(true);
+
+    const stored = (await chrome.storage.local.get('fh_token')).fh_token;
+    expect(stored.ciphertext).toBeDefined();
+    expect(await storage.needsReencryption()).toBe(false);
+    expect((await send('GET_TOKEN')).data.token).toBe(token);
+
+    // After migration the regular PIN lock applies again
+    await chrome.storage.session.remove('fh_token');
+    expect((await reopenPopup()).locked).toBe(true);
+    expect((await send('UNLOCK_TOKEN', { pin: '0000' })).ok).toBe(false);
+    expect((await send('UNLOCK_TOKEN', { pin })).ok).toBe(true);
+  });
+
+  test('legacy plaintext token without a PIN keeps loading unchanged', async () => {
+    await chrome.storage.local.set({ fh_token: token });
+
+    const reopened = await reopenPopup();
+    expect(reopened.locked).toBe(false);
+    expect(reopened.token).toBe(token);
+    expect((await chrome.storage.local.get('fh_token')).fh_token).toBe(token);
+  });
+});
